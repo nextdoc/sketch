@@ -11,6 +11,12 @@ components.
 run [this test](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/happy_path_test.clj) it
 generates the static HTML file below.
 
+**Coming from TypeScript?** Compare the same 13 steps in the
+[TypeScript test](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/happy_path_test.mts).
+With Node 24, run `node --test examples/mobile_weather_app/happy_path_test.mts` from the repository root.
+The TypeScript example passes payloads directly between functions and uses maps for the two stores.
+The Clojure test adds Sketch's model-based routing, Malli validation and diagram generation.
+
 The actors and the step labels are clickable. They will display the state changes made each actor at any step.
 
 The state diagrams are zoomable using your mouse wheel and can be dragged.
