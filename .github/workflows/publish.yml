@@ -51,6 +51,16 @@ jobs:
         run: |
           clojure -M:examples:cljs-diagram:test-cli          
 
+      - name: Prepare node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: TypeScript example test
+        run: |
+          npm ci --ignore-scripts
+          node --test examples/mobile_weather_app/happy_path_test.mts
+
       - name: Create site pages
         run: |
           mkdir -p dist/mobile-weather-app
