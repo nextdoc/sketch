@@ -48,5 +48,5 @@
 
 (defn -main [& _]
   (spit "examples/mobile_weather_app/schemas.json"
-        (str (json/write-str (weather-model) :escape-slash false) "\n")
+        (str (json/write-str (weather-model) :escape-slash false :indent true) "\n")
         :encoding "UTF-8"))
