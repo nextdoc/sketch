@@ -8,16 +8,15 @@
             [io.nextdoc.sketch.sync :as sync]
             [malli.core :as m]
             [malli.error :as me]
-            [rewrite-clj.zip :as z]
             [taoensso.timbre :as log]))
 
 (defonce watcher (atom nil))
 
 (defn generate!
-  [source target]
-  (let [domain-meta (or (-> (io/resource source)
+  [model-path target]
+  (let [domain-meta (or (-> (io/resource model-path)
                             (aero/read-config))
-                        (throw (ex-info "model not found" {:source source})))
+                        (throw (ex-info "model not found" {:source model-path})))
         errors (me/humanize (m/explain :domain domain-meta
                                        {:registry core/model-registry}))
         data-flow-keys (->> [core/data-flow-events core/data-flow-pull-packets]
@@ -37,20 +36,13 @@
       (log/error "invalid actor model!")
       (clojure.pprint/pprint errors))
 
-    ; add missing keys
-    (when-let [changes (sync/sync-model {:file-name     target
-                                         :keys-required (set new-keys)})]
-      (spit target (:source changes))
-      (log/info "added" (str/join ", " (sort (:adds changes))) "to" target))
-
-    ; sort keys
-    (let [root (sync/rewrite-root target)
-          generated-map (some-> root
-                                (z/find z/next (comp #{'generated} z/sexpr))
-                                (z/right))
-          sorted (sync/sort-registry generated-map)]
-      (spit target (z/root-string sorted))
-      (log/debug "updated" target))))
+    (when-let [{:keys [source adds]} (sync/sync-model {:file-name     target
+                                                       :keys-required (set new-keys)})]
+      (io/make-parents target)
+      (spit target source)
+      (when (seq adds)
+        (log/info "added" (str/join ", " (sort adds)) "to" target)))
+    (log/debug "updated" target)))
 
 (defn start!
   [{:keys [model-path registry-path]}]                      ; TODO option to reload registry after gen
@@ -59,7 +51,6 @@
     (cond
       (nil? (io/resource model-path))
       (log/warn "model not found" model-path)
-      ; TODO check/bootstrap registry
       @watcher
       (log/warn "Already watching!")
       :else

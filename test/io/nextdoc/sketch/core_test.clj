@@ -31,11 +31,8 @@
     (is (= '(:deployment :operations)
            (keys (edn/read-string (z/root-string updated))))
         "updated is sorted")
-    ; doc/reminder not avoid using comments in the registry between entries
-    ; they are removed when sorted. instead use comments inside schemas only
-    (is (not (str/includes? (z/root-string updated)
-                            "; map level comment"))
-        "top level comments not maintained")))
+    (is (str/includes? (z/root-string updated) "; map level comment\n :deployment"))
+    (is (str/includes? (z/root-string updated) ";; useful comment"))))
 
 (def registry-fixture "
 {:deployment [:map
