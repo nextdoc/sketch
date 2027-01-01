@@ -11,17 +11,6 @@ components.
 run [this test](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/happy_path_test.clj) it
 generates the static HTML file below.
 
-**Coming from TypeScript?** Compare the same 13 steps in the
-[TypeScript test](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/happy_path_test.mts).
-With Node 24, run `npm ci` and then `node --test examples/mobile_weather_app/happy_path_test.mts` from the repository root.
-The [validation helper](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/validation.mts)
-checks each outgoing route and payload, then the actor's stores after every step. The example still
-passes messages by hand; Sketch handles delivery and generates the diagram in the Clojure test.
-
-You don't need Clojure to run the TypeScript example. If you change the weather model or its Malli
-registry, run `clojure -M -m mobile-weather-app.export-schemas` to refresh `schemas.json`.
-The example pins Zod because its `fromJSONSchema` API is experimental.
-
 The actors and the step labels are clickable. They will display the state changes made each actor at any step.
 
 The state diagrams are zoomable using your mouse wheel and can be dragged.
@@ -41,6 +30,19 @@ If you do, try this:
 - Comment out some of the test steps and see the diagram change when the test is run
 - Start the model watcher (top of test)
     - uncomment the :delete-me request in weather-model and see the changes in weather-registry.cljc
+
+## Coming from TypeScript?
+
+Compare the same 13 steps in the
+[TypeScript test](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/happy_path_test.mts).
+With Node 24, run `npm ci` and then `node --test examples/mobile_weather_app/happy_path_test.mts` from the repository root.
+The [validation helper](https://github.com/nextdoc/sketch/blob/main/examples/mobile_weather_app/validation.mts)
+checks each outgoing route and payload, then the actor's stores after every step. The example still
+passes messages by hand; Sketch handles delivery and generates the diagram in the Clojure test.
+
+You don't need Clojure to run the TypeScript example. If you change the weather model or its Malli
+registry, run `clojure -M -m mobile-weather-app.export-schemas` to refresh `schemas.json`.
+The example pins Zod because its `fromJSONSchema` API is experimental.
 
 ## Why: what problems does this address?
 
