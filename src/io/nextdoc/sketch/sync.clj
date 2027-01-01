@@ -1,9 +1,9 @@
 (ns io.nextdoc.sketch.sync
   (:require [clojure.java.io :as io]
             [clojure.set :as set]
+            [clojure.string :as str]
             [rewrite-clj.node :as node]
-            [rewrite-clj.zip :as z])
-  (:import (clojure.lang ExceptionInfo)))
+            [rewrite-clj.zip :as z]))
 
 (defn rewrite-root
   [file-name]
@@ -14,83 +14,112 @@
         slurp
         z/of-string)))
 
+(defn- split-gap [start gap]
+  ;; Only inspect trivia between forms, not text inside a schema. An inline
+  ;; comment follows its value; a comment on a separate line precedes its key.
+  (let [inline (when (pos? start) (re-find #"^[ \t,]*;[^\n]*" gap))
+        remaining (subs gap (count inline))
+        space (re-find #"^[\s,]*" remaining)]
+    {:inline inline :space space :leading (subs remaining (count space))}))
+
+(defn- registry-layout [map-zloc]
+  (let [nodes (vec (node/children (z/node map-zloc)))
+        text (fn [i j] (apply str (map node/string (subvec nodes i j))))
+        positions (keep-indexed #(when-not (node/printable-only? %2) %1) nodes)
+        pairs (partition 2 positions)
+        gaps (mapv (fn [start end] (split-gap start (text start end)))
+                   (cons 0 (map (comp inc second) pairs))
+                   (concat (map first pairs) [(count nodes)]))]
+    (when (odd? (count positions))
+      (throw (ex-info "missing value in generated registry" {})))
+    {:head    (if (seq pairs) (:space (first gaps)) (text 0 (count nodes)))
+     :entries (mapv (fn [i [k v] before after]
+                      {:key (node/sexpr (nodes k))
+                       :space (when (pos? i) (:space before))
+                       :text (str (:leading before) (text k (inc v)) (:inline after))
+                       :inline? (some? (:inline after))})
+                    (range) pairs gaps (rest gaps))
+     :tail    (if (seq pairs) (str (:space (peek gaps)) (:leading (peek gaps))) "")}))
+
+(defn- update-registry [map-zloc additions]
+  (when-not (z/map? map-zloc)
+    (throw (ex-info "must start at registry map location" {:loc (z/string map-zloc)})))
+  (let [{:keys [head entries tail]} (registry-layout map-zloc)
+        new-entries (for [[k v] additions] {:key k :text (str (pr-str k) " " (pr-str v))})
+        ordered (vec (sort-by :key (concat entries new-entries)))
+        separator (or (some-> entries second :space not-empty)
+                      (re-find #"\n[ \t]*$" head)
+                      "\n ")
+        gap (fn [i] (if (zero? i) head (or (not-empty (:space (ordered i))) separator)))
+        render (fn [i {:keys [text inline?]}]
+                 (let [after (if (= (inc i) (count ordered)) tail (gap (inc i)))]
+                   (str (gap i) text (when (and inline? (not (str/includes? after "\n"))) "\n"))))]
+    (if (= entries ordered)
+      map-zloc
+      (let [source (str "{" (apply str (map-indexed render ordered)) tail "}")]
+        (z/replace map-zloc (z/node (z/of-string source)))))))
+
 (defn insert-sorted-registry-schema
-  "insert a key-value pair into a sorted map.
-   typically used to sync a registry with alpha sorted key entries."
+  "Insert a key-value pair into a registry in keyword order."
   [map-zloc k v]
-  (when-not (map? (z/sexpr map-zloc))
-    (throw (ex-info "must start at registry map location" {:loc (z/sexpr map-zloc)})))
-  (loop [current-key (z/down map-zloc)]                     ; start at first registry key
-    (if (nil? current-key)
-      ;; Insert at the end if no keys are greater
-      (z/assoc map-zloc k v)
-      (if (> (compare (name k) (name (z/sexpr current-key))) 0)
-        (recur (-> current-key (z/right) (z/right)))        ; move to next key
-        ;; insert before the current key if it is larger
-        (-> current-key
-            (z/insert-left k)
-            (z/insert-left v)
-            (z/insert-newline-left)
-            (z/insert-space-left))))))
+  (update-registry map-zloc {k v}))
+
+(defn sort-registry
+  "Sort registry entries without reformatting the schemas."
+  [map-zloc]
+  (update-registry map-zloc {}))
 
 (defn registry-form-loc
   "starting anywhere inside a registry map, nav back up to the registry map location"
   [zloc]
-  (loop [current zloc]
-    (let [form (z/sexpr current)]
-      (if (map? form)                                       ; registry is a map
-        current
-        (recur (z/up current))))))
+  (some-> zloc (z/find z/up z/map?)))
+
+(defn- generated-def [root]
+  ;; Search top-level forms only. A reference to generated, or a definition
+  ;; inside a comment form, is not the registry.
+  (z/find root #(and (z/list? %)
+                     (= 'def (some-> % z/down z/sexpr))
+                     (= 'generated (some-> % z/down z/right z/sexpr)))))
+
+(defn- add-generated-def [root]
+  (let [ns-form (z/find root #(and (z/list? %) (= 'ns (some-> % z/down z/sexpr))))
+        next-form (if ns-form (z/right ns-form) root)]
+    (if (and next-form (not= :forms (z/tag next-form)))
+      (-> next-form
+          (z/insert-left* (node/coerce '(def generated {})))
+          (z/insert-left* (node/newlines 2))
+          z/left)
+      (let [s (z/root-string root)]
+        (-> (str s (when (seq s) "\n") "(def generated {})\n")
+            z/of-string z/rightmost)))))
+
+(defn- registry-map [generated]
+  (let [sym (-> generated z/down z/right)
+        value (z/right sym)]
+    (cond
+      (nil? value) (-> sym (z/insert-right {}) z/right)
+      (= "nil" (z/string value)) (z/replace value {})
+      :else (z/rightmost value))))
 
 (defn sync-model
-  "sync the registry named 'generated' in a source file, ensuring all required keys are present.
-   returns nil if no changes needed else the updated source and changes.
-   throws if keys are present that are not required."
+  "Return the updated registry source and added keys, or nil when already in sync.
+   Throw if the registry contains unexpected keys."
   [{:keys [file-name keys-required]}]
-  (let [;; read or create source
-        root (try (rewrite-root file-name)
-                  (catch ExceptionInfo _
-                    (println "File not found." file-name)
-                    (z/of-string "(ns to-do)\n")))
-        ;; find or insert the "generated" def form
-        generated (or (some-> root
-                              (z/find z/next (comp #{'generated} z/sexpr))
-                              (z/up))
-                      (-> root
-                          (z/insert-right '(def generated {}))
-                          (z/right)
-                          (z/insert-newline-left 2)
-                          (z/find 'ns z/prev)
-                          (z/find 'generated z/next)))
-        ;; nav down to the "generated" map
-        generated-map (-> generated (z/down) (z/right) (z/right))
-        existing-keys (-> generated-map (z/sexpr) keys set)
-        adds (set/difference keys-required existing-keys)]
-    (when-let [invalid (seq (remove keys-required existing-keys))]
-      (throw (ex-info "extra keys found in generated registry" {:invalid invalid})))
-    (when (seq adds)
-      (let [;; insert new keys maintaining sort order
-            with-adds (reduce (fn [zloc new-key]
-                                (-> zloc
-                                    (registry-form-loc)
-                                    (insert-sorted-registry-schema new-key [:map])))
-                              generated-map
-                              adds)]
-        {:adds   adds
-         :source (z/root-string with-adds)}))))
-
-(defn sort-registry
-  "sort a zloc which is a map i.e. return a zloc which is a sorted map"
-  [map-zloc]
-  (->> (z/down map-zloc)                                    ; Go to the first child of the map (first key or val)
-       (iterate z/right)                                    ; Create an infinite seq of siblings
-       (take-while identity)                                ; Take until nil (end of children)
-       (map z/node)                                         ; convert all zlocs into nodes
-       (partition 2)                                        ; Pair keys with values
-       (sort-by (comp node/sexpr first))                    ; Sort by keys
-       (map #(interpose (node/spaces 2) %))
-       (interpose [(node/newlines 1) (node/spaces 1)])
-       (reduce into [])                                     ; Convert back to single seq
-       (node/map-node)                                      ; load into a map node
-       (z/replace map-zloc)                                 ; replace existing loc
-       ))
+  (let [f (io/file file-name)
+        source (if (.exists f) (slurp f) "(ns to-do)\n")
+        root (z/of-string source)
+        generated (or (generated-def root) (add-generated-def root))
+        registry (registry-map generated)]
+    (when-not (z/map? registry)
+      (throw (ex-info "generated must be a map" {:name file-name})))
+    (let [existing (set (keys (z/sexpr registry)))
+          adds (set/difference keys-required existing)]
+      (when-let [invalid (seq (set/difference existing keys-required))]
+        (throw (ex-info "extra keys found in generated registry" {:invalid invalid})))
+      (let [result (update-registry registry (zipmap adds (repeat [:map])))
+            updated (z/root-string result)]
+        (when (not= updated (z/root-string root))
+          {:adds adds
+           :source (if (str/includes? source "\r\n")
+                     (str/replace updated "\n" "\r\n")
+                     updated)})))))
