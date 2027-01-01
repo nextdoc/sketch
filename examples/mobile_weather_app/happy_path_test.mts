@@ -1,9 +1,9 @@
-// Run with Node 24: node --test examples/mobile_weather_app/happy_path_test.mts
-// Compare with happy_path_test.clj. The functions pass the message payloads
-// directly; Sketch supplies the routing, Malli validation and diagram in Clojure.
+// Node 24: npm ci && node --test examples/mobile_weather_app/happy_path_test.mts
+// Compare with happy_path_test.clj. We check the model but pass payloads by hand.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { actor } from './validation.mts';
 
 type User = {
   userId: string;
@@ -26,7 +26,11 @@ type WeatherRequest = { userName: string; latitude: number; longitude: number };
 type OneCall = { appId: string; lat: number; lon: number };
 
 function store() {
-  return { userProfiles: new Map<string, User>(), cities: new Map<string, City>() };
+  const userProfiles = new Map<string, User>();
+  const cities = new Map<string, City>();
+  // The registry calls this collection "citys". Malli sets export as arrays.
+  const snapshot = () => ({ userProfiles: [...userProfiles.values()], citys: [...cities.values()] });
+  return { userProfiles, cities, snapshot };
 }
 
 function initialFixtures() {
@@ -52,13 +56,20 @@ test('happy path: a new user gets the current weather and then a storm alert', (
   const coreData = store();
   const ddb = store();
   const env = new Map<string, string>();
+  const phone = actor('iphone-weather-app', { 'core-data': coreData.snapshot });
+  const aws = { ddb: ddb.snapshot, env: () => Object.fromEntries(env) };
+  const lambda = actor('aws-lambda', aws);
+  const worker = actor('aws-sqs-worker', aws);
+  const weather = actor('open-weather-api');
 
   function appUserInfoRequest(): UserRequest {
     assert.equal(coreData.userProfiles.size, 0);
     assert.equal(coreData.cities.size, 0);
     const user = { userId: randomUUID(), userName: iphone.userName };
     coreData.userProfiles.set(user.userId, user);
-    return { type: 'user-info', userName: user.userName };
+    return phone.send<UserRequest>('aws-lambda', 'user-info-request', {
+      type: 'user-info', userName: user.userName,
+    });
   }
 
   function lambdaColdStart() {
@@ -70,7 +81,7 @@ test('happy path: a new user gets the current weather and then a storm alert', (
     assert.equal(matches.length, 0); // The new-user case in weather_domain.cljc.
     const user: User = { userId: randomUUID(), userName, status: 'active' };
     ddb.userProfiles.set(user.userId, user);
-    return user;
+    return lambda.send('iphone-weather-app', 'user-info-response', user);
   }
 
   function appHandleUserResponse(user: User): WeatherRequest {
@@ -79,13 +90,15 @@ test('happy path: a new user gets the current weather and then a storm alert', (
     assert.notEqual(temporary.userId, user.userId);
     coreData.userProfiles.delete(temporary.userId);
     coreData.userProfiles.set(user.userId, user);
-    return { userName: user.userName, latitude: iphone.lat, longitude: iphone.long };
+    return phone.send('aws-lambda', 'weather-info-request', {
+      userName: user.userName, latitude: iphone.lat, longitude: iphone.long,
+    });
   }
 
   function oneCall(lat: number, lon: number): OneCall {
     const appId = env.get('API_KEY');
     assert.ok(appId);
-    return { appId, lat, lon };
+    return lambda.send('open-weather-api', 'one-call-request', { appId, lat, lon });
   }
 
   function lambdaWeatherStart({ userName, latitude, longitude }: WeatherRequest) {
@@ -97,16 +110,20 @@ test('happy path: a new user gets the current weather and then a storm alert', (
     return oneCall(latitude, longitude);
   }
 
-  function apiWeatherResponse({ lat, lon }: OneCall) {
+  function weatherAt({ lat, lon }: OneCall) {
     assert.equal(lat, sydney.lat);
     assert.equal(lon, sydney.lon);
     return sydney;
   }
 
+  function apiWeatherResponse(request: OneCall) {
+    return weather.send('aws-lambda', 'one-call-response', weatherAt(request));
+  }
+
   function lambdaWeatherResponse({ timezone, current }: typeof sydney): City {
     const city = { id: randomUUID(), name: timezone, temp: current.temp, feelsLike: current.feelsLike };
     ddb.cities.set(city.id, city);
-    return city;
+    return lambda.send('iphone-weather-app', 'weather-info-response', city);
   }
 
   function appWeatherResponse(city: City) {
@@ -122,8 +139,8 @@ test('happy path: a new user gets the current weather and then a storm alert', (
   }
 
   function apiWeatherAlertResponse(request: OneCall) {
-    return {
-      ...apiWeatherResponse(request),
+    return weather.send('aws-lambda', 'one-call-response', {
+      ...weatherAt(request),
       alerts: [{
         senderName: 'Bureau of Meteorology',
         event: 'Severe Thunderstorm Warning',
@@ -131,7 +148,7 @@ test('happy path: a new user gets the current weather and then a storm alert', (
         description: 'Severe thunderstorms likely to produce damaging winds and heavy rainfall',
         tags: ['Thunderstorm', 'Rain', 'Wind'],
       }],
-    };
+    });
   }
 
   function lambdaPushWeatherAlert({ timezone, alerts }: ReturnType<typeof apiWeatherAlertResponse>) {
@@ -140,8 +157,10 @@ test('happy path: a new user gets the current weather and then a storm alert', (
     const withAlerts = { ...city, alerts: alerts.map(alert => alert.description) };
     ddb.cities.set(city.id, withAlerts);
     return {
-      weatherChange: withAlerts,
-      processAlert: { cityName: timezone, alertCount: alerts.length },
+      weatherChange: lambda.send('iphone-weather-app', 'weather-change', withAlerts),
+      processAlert: lambda.send('aws-sqs-worker', 'process-alert', {
+        cityName: timezone, alertCount: alerts.length,
+      }),
     };
   }
 
@@ -157,29 +176,47 @@ test('happy path: a new user gets the current weather and then a storm alert', (
   }
 
   // app-start-chapter: request/response, then polling and two independent events.
-  const request = appUserInfoRequest();
-  lambdaColdStart();
-  const user = apiUserInfoResponse(request);
-  const location = appHandleUserResponse(user);
+  const request = phone.step(appUserInfoRequest);
+  lambda.step(lambdaColdStart);
+  const user = lambda.step(() => apiUserInfoResponse(request));
+  const location = phone.step(() => appHandleUserResponse(user));
   assert.deepEqual([...coreData.userProfiles.values()], [user]);
   assert.equal(user.status, 'active');
 
-  const initial = lambdaWeatherStart(location);
-  const city = lambdaWeatherResponse(apiWeatherResponse(initial));
-  appWeatherResponse(city);
+  const initial = lambda.step(() => lambdaWeatherStart(location));
+  const conditions = weather.step(() => apiWeatherResponse(initial));
+  const city = lambda.step(() => lambdaWeatherResponse(conditions));
+  phone.step(() => appWeatherResponse(city));
   assert.equal(coreData.cities.get(city.id)?.temp, 295.15);
 
-  const polls = lambdaPollWeather();
+  const polls = lambda.step(lambdaPollWeather);
   assert.deepEqual(polls, [initial]);
   const [poll] = polls;
   assert.ok(poll);
-  const events = lambdaPushWeatherAlert(apiWeatherAlertResponse(poll));
+  const alert = weather.step(() => apiWeatherAlertResponse(poll));
+  const events = lambda.step(() => lambdaPushWeatherAlert(alert));
   assert.deepEqual(events.processAlert, { cityName: 'Australia/Sydney', alertCount: 1 });
-  sqsProcessAlert(events.processAlert);
+  worker.step(() => sqsProcessAlert(events.processAlert));
   assert.equal(coreData.cities.get(city.id)?.alerts, undefined);
-  appWeatherChange(events.weatherChange);
+  phone.step(() => appWeatherChange(events.weatherChange));
   assert.deepEqual([...coreData.cities.values()], [...ddb.cities.values()]);
   assert.deepEqual(coreData.cities.get(city.id)?.alerts, [
     'Severe thunderstorms likely to produce damaging winds and heavy rainfall',
   ]);
+});
+
+test('a message needs both a permitted route and a valid payload', () => {
+  const phone = actor('iphone-weather-app', { 'core-data': store().snapshot });
+  const request = { type: 'user-info', userName: 'Rich' };
+  assert.throws(() => phone.send('aws-sqs-worker', 'user-info-request', request), /Expected one flow/);
+  assert.throws(() => phone.send('aws-lambda', 'user-info-request', { ...request, extra: true }),
+    /aws-lambda\/user-info-request/);
+});
+
+test('a step that sends nothing still validates the resulting state', () => {
+  const ddb = store();
+  const worker = actor('aws-sqs-worker', { ddb: ddb.snapshot, env: () => ({}) });
+  assert.throws(() => worker.step(() => {
+    ddb.userProfiles.set('bad', { userId: 'not a UUID', userName: 'Rich' });
+  }), /aws-sqs-worker\/ddb/);
 });
