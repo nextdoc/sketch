@@ -3,6 +3,48 @@
             [io.nextdoc.sketch.run :as run]
             [io.nextdoc.sketch.state :as state]))
 
+(deftest store-type-checked-before-first-use
+  (let [db {:id :db :type :database :entities #{:user}}
+        env {:id :env :type :associative :entities #{:config}}
+        model {:locations {:app {:state {:db db :env env}}}}
+        make-store #(state/state-store-with-context {:id % :model-parsed model})]
+    (doseq [[impl meta] [[(make-store :env) db] [(make-store :db) env]]]
+      (is (= (select-keys meta [:id :type])
+             (try (run/state-store-wrapped impl meta)
+                  (catch clojure.lang.ExceptionInfo ex (ex-data ex))))))
+    (let [system (atom run/empty-system)
+          tracked (fn [store meta]
+                    (-> store
+                        (run/state-store-wrapped meta)
+                        (run/tracking-state-store (:id meta) :app/actor system)))
+          lookup (tracked (make-store :env) env)
+          database (tracked (make-store :db) db)]
+      (is (not (satisfies? state/StateDatabase lookup)))
+      (is (not (satisfies? state/StateAssociative database)))
+      (is (= {:users #{}} (state/as-map database)))
+      (is (= {} (state/as-lookup lookup)))
+      (is (empty? (:actor-state-usage @system)))
+      (state/put-value! lookup :key "value")
+      (state/put-record! database :users {:id 1})
+      (is (= {:app/actor #{:db :env}} (:actor-state-usage @system)))
+      (testing "a legacy dual store only exposes the declared operations to the actor"
+        (let [legacy (state/atom-state-store)]
+          (is (not (satisfies? state/StateDatabase (tracked legacy env))))
+          (is (= {} (state/as-map legacy)) "no database tables for associative entities"))
+        (is (not (satisfies? state/StateAssociative (tracked (state/atom-state-store) db))))))))
+
+(defn- use-core-data []
+  {:actor :iphone/weather-app
+   :action "access Core Data"
+   :handler (fn [_] (is false "a mismatched store reached the handler"))})
+
+(deftest reject-a-mismatched-factory-before-the-handler
+  (doseq [factory-key [:state-store :state-store-context]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not match the model"
+                          (run/run-steps! {:model "mobile_weather_app/weather-model.edn"
+                                           :steps [#'use-core-data]
+                                           factory-key (fn [_] (state/atom-associative-store))})))))
+
 (deftest tracking-state-store-test
   (testing "tracking-state-store records actor access to state stores"
     (let [system (atom run/empty-system)

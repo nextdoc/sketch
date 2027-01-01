@@ -16,67 +16,64 @@
             [taoensso.timbre :as log])
   (:import (clojure.lang ExceptionInfo)))
 
+(defn- associative-view [impl record-usage!]
+  (reify state/StateAssociative
+    (get-value [_ id]
+      (record-usage!)
+      (state/get-value impl id))
+    (put-value! [_ id value]
+      (record-usage!)
+      (state/put-value! impl id value))
+    (delete-value! [_ id]
+      (record-usage!)
+      (state/delete-value! impl id))
+    (as-lookup [_] (state/as-lookup impl))))
+
+(defn- database-view [impl record-usage!]
+  (reify state/StateDatabase
+    (create-table [_ entity] (state/create-table impl entity))
+    (get-record [_ entity id]
+      (record-usage!)
+      (state/get-record impl entity id))
+    (query [_ entity predicate]
+      (record-usage!)
+      (state/query impl entity predicate))
+    (put-record! [_ entity record]
+      (record-usage!)
+      (state/put-record! impl entity record))
+    (delete-record! [_ entity id]
+      (record-usage!)
+      (state/delete-record! impl entity id))
+    (clear! [_] (state/clear! impl))
+    (as-map [_] (state/as-map impl))))
+
 (defn state-store-wrapped
-  "A delegate state store implementation that creates tables and TODO validates types for all entities persisted in the store"
-  [impl {:keys [entities]}]
-  (doseq [entity entities]
-    (state/create-table impl (keyword (str (name entity) "s"))))
-  (reify
-    state/StateAssociative
-    (get-value [this id] (state/get-value impl id))
-    (put-value! [this id value] (state/put-value! impl id value))
-    (delete-value! [this id] (state/delete-value! impl id))
-    (as-lookup [this] (state/as-lookup impl))
-    state/StateDatabase
-    (get-record [_ entity-type id]
-      (state/get-record impl entity-type id))
-    (query [_ entity-type predicate]
-      (state/query impl entity-type predicate))
-    (put-record! [_ entity-type record]
-      ; TODO check entity type allowed in meta
-      (state/put-record! impl entity-type record))
-    (delete-record! [_ entity-type id]
-      (state/delete-record! impl entity-type id))
-    (clear! [_]
-      (state/clear! impl))
-    (as-map [_]
-      (state/as-map impl))))
+  "Validate a factory result before creating tables or exposing the store to a handler."
+  [impl {:keys [id type entities]}]
+  (when-not (case type
+              :database (satisfies? state/StateDatabase impl)
+              :associative (satisfies? state/StateAssociative impl)
+              false)
+    (throw (ex-info "state store does not match the model" {:id id :type type})))
+  (when (= type :database)
+    (doseq [entity entities]
+      (state/create-table impl (keyword (str (name entity) "s")))))
+  ;; A legacy factory can supply both protocols. Expose only the one in the model.
+  (if (and (satisfies? state/StateDatabase impl) (satisfies? state/StateAssociative impl))
+    (case type
+      :database (database-view impl (constantly nil))
+      :associative (associative-view impl (constantly nil)))
+    impl))
 
 (defn tracking-state-store
-  "Wraps a state store to track actor access. Actor-key is bound at creation time (functional).
-   Records usage in system atom under :actor-state-usage as {actor-key #{store-ids}}."
+  "Track access by actor without adding protocols the store does not implement."
   [impl store-id actor-key system]
-  (let [record-usage! #(swap! system update-in [:actor-state-usage actor-key] (fnil conj #{}) store-id)]
-    (reify
-      state/StateAssociative
-      (get-value [_ id]
-        (record-usage!)
-        (state/get-value impl id))
-      (put-value! [_ id value]
-        (record-usage!)
-        (state/put-value! impl id value))
-      (delete-value! [_ id]
-        (record-usage!)
-        (state/delete-value! impl id))
-      (as-lookup [_]
-        (state/as-lookup impl))
-      state/StateDatabase
-      (get-record [_ entity-type id]
-        (record-usage!)
-        (state/get-record impl entity-type id))
-      (query [_ entity-type predicate]
-        (record-usage!)
-        (state/query impl entity-type predicate))
-      (put-record! [_ entity-type record]
-        (record-usage!)
-        (state/put-record! impl entity-type record))
-      (delete-record! [_ entity-type id]
-        (record-usage!)
-        (state/delete-record! impl entity-type id))
-      (clear! [_]
-        (state/clear! impl))
-      (as-map [_]
-        (state/as-map impl)))))
+  (let [record-usage! #(swap! system update-in [:actor-state-usage actor-key] (fnil conj #{}) store-id)
+        database (when (satisfies? state/StateDatabase impl) (database-view impl record-usage!))
+        lookup (when (satisfies? state/StateAssociative impl) (associative-view impl record-usage!))]
+    (if (and database lookup)
+      (state/combined-store database lookup)
+      (or database lookup))))
 
 (def empty-system {:state-stores            {}
                    :actor-state-usage       {}              ;; {actor-key #{store-ids...}} tracks which actors accessed which stores

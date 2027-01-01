@@ -232,7 +232,7 @@
             ; simple state store factory, when only needing store id to decide how to emulate state
             ; :state-store           (fn [id] (sketch-state/atom-state-store))
 
-            ; alternative store factory with more runtime context
+            ; Select StateDatabase or StateAssociative from the model, including custom primary keys.
             :state-store-context   sketch-state/state-store-with-context
 
             :registry              (model/registry)

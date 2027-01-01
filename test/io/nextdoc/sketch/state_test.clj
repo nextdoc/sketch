@@ -2,6 +2,24 @@
   (:require [clojure.test :refer :all]
             [io.nextdoc.sketch.state :as state]))
 
+(deftest context-selects-the-declared-store
+  (let [model {:locations {:aws {:state {:env {:id :env :type :associative}
+                                         :ddb {:id :ddb :type :database
+                                               :primary-keys {:users [:org :user-id]}}}}}}
+        make-store #(state/state-store-with-context {:id % :model-parsed model})
+        env (make-store :env)
+        db (make-store :ddb)]
+    (is (satisfies? state/StateAssociative env))
+    (is (not (satisfies? state/StateDatabase env)))
+    (is (satisfies? state/StateDatabase db))
+    (is (not (satisfies? state/StateAssociative db)))
+    (state/put-value! env :region "east")
+    (is (= {:region "east"} (state/as-lookup env)))
+    (state/create-table db :users)
+    (state/put-record! db :users {:org 1 :user-id 2})
+    (is (= {:org 1 :user-id 2} (state/get-record db :users [1 2])))
+    (is (thrown? clojure.lang.ExceptionInfo (make-store :unknown)))))
+
 (deftest record-id-uniqueness-test
   (testing "Only one record per ID can exist in a database state store"
     (let [store (state/atom-state-store)]
